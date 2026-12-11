@@ -59,7 +59,14 @@ async def _process_queue() -> None:
             _queue.task_done()
 
 
-processing_task = asyncio.create_task(_process_queue())
+_processing_task: Optional[asyncio.Task] = None
+
+
+def ensure_queue_worker() -> None:
+    """Start the background queue worker once an event loop is running."""
+    global _processing_task
+    if _processing_task is None or _processing_task.done():
+        _processing_task = asyncio.create_task(_process_queue())
 
 
 def get_song_path(key: str) -> Optional[Path]:
@@ -147,6 +154,7 @@ async def download_telegram_file(file_id: str) -> Optional[Path]:
 
 
 async def add_to_download_queue(video_id: str) -> None:
+    ensure_queue_worker()
     await _queue.put(video_id)
 
 
