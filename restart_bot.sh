@@ -1,5 +1,8 @@
 #!/bin/bash
 
+# Always work from the repo directory, wherever the script was started from
+cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" || exit 1
+
 LOGFILE="/tmp/restart_debug.log"
 PORT=8000
 
@@ -44,7 +47,7 @@ free_port() {
   pkill -f 'ffmpeg .*icecast://' 2>/dev/null && sleep 1
 
   echo "Starting new tmux session"
-  tmux new-session -s 0 -d "/home/radio/.local/bin/poetry run uvicorn app.main:app 2>&1 | tee -a ../bot.log"
+  tmux new-session -s 0 -d -c "$PWD" "/home/radio/.local/bin/poetry run uvicorn app.main:app 2>&1 | tee -a bot.log"
 
   echo "tmux new-session exit code: $?"
   echo "Restart script completed at $(date)"

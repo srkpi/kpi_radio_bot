@@ -2,15 +2,24 @@ name: Deployment - Dev
 on:
   push:
     branches: [ dev ]
+
+# Never run two deploys at the same time (two bot instances fight for port 8000)
+concurrency:
+  group: deploy-dev
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 40
     steps:
       - name: Build and start
-        uses: appleboy/ssh-action@master
+        uses: appleboy/ssh-action@v1.1.0
         with:
           host: ${{ secrets.PRODUCTION_HOST }}
           username: ${{ secrets.PRODUCTION_USERNAME }}
           password: ${{ secrets.PRODUCTION_PASSWORD }}
           port: ${{ secrets.PRODUCTION_PORT }}
+          script_stop: true
+          command_timeout: 30m
           script: ./kpi_radio_bot.sh
