@@ -51,6 +51,7 @@ from app.bot.services.playlist_queue import (
 from app.bot.services.song_downloader import (
     add_to_download_queue,
     delete_song,
+    download_song,
     download_telegram_file,
     get_song_path,
     is_downloading,
@@ -1448,12 +1449,15 @@ async def force_play(message: Message, uow: UnitOfWork):
             video_id = video_info["video_id"]
             title = video_info["title"]
             duration = video_info.get("duration") or 0
+
             existing_path = get_song_path(video_id)
-            song_path = (
-                str(existing_path)
-                if existing_path
-                else f"https://youtube.com/watch?v={video_id}"
-            )
+            downloaded_path = existing_path or await download_song(video_id)
+
+            if not downloaded_path:
+                await message.reply("Не вдалось завантажити відео :(")
+                return
+
+            song_path = str(downloaded_path)
 
     elif reply and (reply.audio or reply.voice):
         attachment = reply.audio or reply.voice
@@ -1636,11 +1640,9 @@ async def force_play_playlist(message: Message, uow: UnitOfWork, is_once: bool):
             orders.append(order)
 
             if order_idx == 0:
-                song_path = get_song_path(video_id)
+                song_path = get_song_path(video_id) or await download_song(video_id)
                 if song_path:
                     player.play(str(song_path))
-                else:
-                    player.play(f"https://youtube.com/watch?v={video_id}")
             else:
                 await add_to_download_queue(video_id)
 

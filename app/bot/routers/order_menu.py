@@ -30,8 +30,6 @@ from app.bot.routers.player_menu import get_ethers_info, select_ether_handler
 from app.bot.services.song_downloader import (
     add_to_download_queue,
     add_telegram_to_download_queue,
-    download_telegram_file,
-    get_song_path,
 )
 from app.bot.states.alert_state import get_alert_state
 from app.bot.states.main import MainStates
@@ -833,17 +831,11 @@ async def on_ether_selected(
         # Play right now
         order.play_start = datetime.now()
 
-        if is_file_order:
-            # Download from Telegram and play (file is usually small, fast)
-            downloaded = await download_telegram_file(file_id)
-            if downloaded:
-                player.play(str(downloaded))
-        else:
-            song_path = get_song_path(video_id)
-            if song_path:
-                player.play(str(song_path))
-            else:
-                player.play(f"https://youtube.com/watch?v={video_id}")
+        # Always download the song before handing it to the player (mpv's
+        # ytdl hook is unreliable for direct YouTube URLs).
+        source = await _get_order_play_source(order)
+        if source:
+            player.play(source)
 
         await uow.flush()
 

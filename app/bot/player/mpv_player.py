@@ -12,6 +12,7 @@ from app.bot.repositories.uow import UnitOfWork
 from app.bot.services.alarm_queue import cleanup_stale_orders
 from app.bot.services.song_downloader import (
     delete_song,
+    download_song,
     download_telegram_file,
     get_song_path,
     get_telegram_file_key,
@@ -191,7 +192,17 @@ async def _get_order_play_source(order: Order) -> Optional[str]:
         path = get_song_path(order.video_id)
         if path:
             return str(path)
-        return f"https://youtube.com/watch?v={order.video_id}"
+
+        # Always download before playing: mpv's ytdl hook is unreliable for
+        # direct YouTube URLs (format extraction can fail), so we never hand
+        # it a youtube.com link anymore - we download first and play the
+        # local file.
+        downloaded = await download_song(order.video_id)
+        if downloaded:
+            return str(downloaded)
+
+        print(f"Could not download YouTube video {order.video_id} for order {order.id}")
+        return None
     return None
 
 
