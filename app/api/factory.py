@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import socket
 
 import aiohttp
 import ngrok
@@ -27,6 +28,25 @@ from app.settings import settings
 logger = logging.getLogger(__name__)
 
 TUNNEL_CHECK_INTERVAL_SECONDS = 30
+APP_PORT = 8000
+
+
+def ensure_port_is_free(port: int = APP_PORT, host: str = "127.0.0.1") -> None:
+    """Fail fast if another instance already listens on the port.
+
+    uvicorn binds its socket only AFTER the lifespan startup finished, so a second
+    instance would first steal the Telegram webhook and the icecast mount and only
+    then die with "address already in use".
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((host, port))
+        except OSError as exc:
+            raise RuntimeError(
+                f"Port {port} is already in use: another bot instance is probably "
+                f"still running. Find it with: ss -ltnp 'sport = :{port}'"
+            ) from exc
 
 
 async def update_admins(bot: Bot) -> None:
@@ -119,6 +139,8 @@ async def tunnel_watchdog(app: FastAPI, bot: Bot, token: str) -> None:
 def create_app(bot: Bot, dispatcher: Dispatcher, webhook_secret: str) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        ensure_port_is_free()
+
         use_ngrok = settings.DOMAIN_URL is None
         token = ""
 
