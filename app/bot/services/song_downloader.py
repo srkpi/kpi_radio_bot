@@ -159,6 +159,7 @@ async def add_to_download_queue(video_id: str) -> None:
 
 
 async def add_telegram_to_download_queue(file_id: str) -> None:
+    ensure_queue_worker()
     await _queue.put({"type": "telegram", "file_id": file_id})
 
 

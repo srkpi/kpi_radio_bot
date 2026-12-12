@@ -1,3 +1,6 @@
+import asyncio
+import logging
+
 import aiohttp
 import ngrok
 import requests
@@ -20,6 +23,10 @@ from app.api.exception_handler import exception_handler
 from app.api.stubs import BotStub, DispatcherStub, SecretStub
 from app.bot.consts.commands import ADMIN_COMMANDS, USER_COMMANDS
 from app.settings import settings
+
+logger = logging.getLogger(__name__)
+
+TUNNEL_CHECK_INTERVAL_SECONDS = 30
 
 
 async def update_admins(bot: Bot) -> None:
@@ -82,16 +89,54 @@ def pick_token_by_date(
     return tokens[index], index
 
 
+async def tunnel_watchdog(app: FastAPI, bot: Bot, token: str) -> None:
+    """Re-open the ngrok tunnel (and re-set the webhook) if it goes offline."""
+    while True:
+        await asyncio.sleep(TUNNEL_CHECK_INTERVAL_SECONDS)
+        try:
+            current = str(settings.BASE_URL).rstrip("/")
+            alive = [listener.url().rstrip("/") for listener in await ngrok.get_listeners()]
+            if current in alive:
+                continue
+
+            logger.warning("ngrok tunnel %s is offline, reopening it", current)
+            ngrok.set_auth_token(token)
+            listener = await ngrok.connect(8000)
+            app.state.ngrok_listener = listener
+            settings.BASE_URL = AnyUrl(listener.url())
+
+            await bot.set_webhook(
+                settings.WEBHOOK_URL,
+                secret_token=settings.TELEGRAM_SECRET.get_secret_value(),
+            )
+            logger.info("ngrok tunnel reopened: %s", settings.BASE_URL)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("ngrok watchdog failed, will retry")
+
+
 def create_app(bot: Bot, dispatcher: Dispatcher, webhook_secret: str) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        tokens = get_clean_ngrok_tokens()
-        token, index = pick_token_by_date(tokens)
-        print("Using NGROK token #%s of %s", index + 1, len(tokens))
+        use_ngrok = settings.DOMAIN_URL is None
+        token = ""
 
-        ngrok.set_auth_token(token)
-        tunnel = await ngrok.connect(8000)
-        settings.BASE_URL = AnyUrl(tunnel.url())
+        if use_ngrok:
+            tokens = get_clean_ngrok_tokens()
+            token, index = pick_token_by_date(tokens)
+            print(f"Using NGROK token #{index + 1} of {len(tokens)}")
+
+            ngrok.set_auth_token(token)
+            tunnel = await ngrok.connect(8000)
+            # Keep a strong reference: the listener must live as long as the app
+            app.state.ngrok_listener = tunnel
+            settings.BASE_URL = AnyUrl(tunnel.url())
+            logger.info("ngrok tunnel is up: %s", settings.BASE_URL)
+        else:
+            # Own domain: a reverse proxy (e.g. Caddy) forwards it to this app
+            settings.BASE_URL = AnyUrl(settings.DOMAIN_URL)
+            logger.info("Using own domain, ngrok is disabled: %s", settings.BASE_URL)
 
         alarm_token = settings.UKRAINEALARM_TOKEN.get_secret_value()
         if alarm_token:
@@ -112,9 +157,19 @@ def create_app(bot: Bot, dispatcher: Dispatcher, webhook_secret: str) -> FastAPI
         await upate_commands(bot)
         update_monitor_url()
 
+        watchdog = (
+            asyncio.create_task(tunnel_watchdog(app, bot, token)) if use_ngrok else None
+        )
+
         yield
-        await dispatcher.emit_shutdown(**workflow_data)
-        ngrok.disconnect()
+
+        if watchdog:
+            watchdog.cancel()
+        try:
+            await dispatcher.emit_shutdown(**workflow_data)
+        finally:
+            if use_ngrok:
+                await ngrok.disconnect()
 
     app = FastAPI(lifespan=lifespan)
 

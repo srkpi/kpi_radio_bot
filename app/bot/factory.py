@@ -13,7 +13,10 @@ from app.bot.player.streamer import ffmpeg_streamer
 from app.bot.routers import router
 from app.bot.scheduler import Scheduler
 from app.bot.services.statistics import update_statistics
-from app.bot.services.song_downloader import set_bot_instance
+from app.bot.services.song_downloader import (
+    ensure_queue_worker,
+    set_bot_instance,
+)
 from app.bot.services.volume_changer import VolumeChanger
 from app.database import sessionmaker, engine
 from app.redis import redis_connection
@@ -31,6 +34,7 @@ async def on_startup(bot: Bot) -> None:
         await conn.run_sync(Base.metadata.create_all)
 
     set_bot_instance(bot)
+    ensure_queue_worker()
 
     await VolumeChanger.load_volume_points_by_session(sessionmaker)
     VolumeChanger.check_and_set_nearest_volume()
@@ -63,7 +67,10 @@ async def on_startup(bot: Bot) -> None:
 
 async def on_shutdown(bot: Bot) -> None:
     await ffmpeg_streamer.stop()
-    await bot.delete_webhook()
+    try:
+        await bot.delete_webhook()
+    finally:
+        await bot.session.close()
 
 
 def create_dispatcher() -> Dispatcher:

@@ -12,7 +12,7 @@ class Settings(BaseSettings):
     UPTIME_API_TOKEN: SecretStr
     UPTIME_MONITOR_ID: SecretStr
 
-    NGROK_AUTHTOKEN: SecretStr
+    NGROK_AUTHTOKEN: SecretStr = SecretStr("")
     UKRAINEALARM_TOKEN: SecretStr
 
     ADMINS_CHAT_ID: int = 1568892912
@@ -22,7 +22,21 @@ class Settings(BaseSettings):
     ADMINS_STREAM_THREAD_ID: Optional[int]
     ADMINS: Optional[list[int]] = None
 
+    # Own domain (e.g. "bot.example.com" or "https://bot.example.com") that is
+    # forwarded to this app by a reverse proxy such as Caddy. If set, ngrok is
+    # not used at all.
+    DOMAIN: Optional[str] = None
+
     BASE_URL: AnyUrl = AnyUrl("http://localhost:8000")
+
+    @property
+    def DOMAIN_URL(self) -> Optional[str]:
+        domain = (self.DOMAIN or "").strip().rstrip("/")
+        if not domain:
+            return None
+        if "://" not in domain:
+            domain = f"https://{domain}"
+        return domain
 
     SPOTIPY_CLIENT_ID: SecretStr
     SPOTIPY_CLIENT_SECRET: SecretStr
