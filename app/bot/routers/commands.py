@@ -5,6 +5,7 @@ import os
 import sqlite3
 import subprocess
 import re
+import tempfile
 
 from datetime import date, datetime, time, timedelta
 import threading
@@ -1147,9 +1148,28 @@ async def send_database(message: Message, uow: UnitOfWork):
     ).start()
 
 
+def _backup_database(destination: str) -> None:
+    source = sqlite3.connect("radio.db")
+    target = sqlite3.connect(destination)
+    try:
+        source.backup(target)
+    finally:
+        target.close()
+        source.close()
+
+
 async def send_database_sql(message: Message, uow: UnitOfWork):
     await uow.flush()
-    await message.reply_document(document=FSInputFile("radio.db"))
+
+    # The database runs in WAL mode: recent commits can still be in radio.db-wal,
+    # so the file itself is not a complete copy. The backup API makes a
+    # consistent one even while the bot keeps writing.
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        backup_path = os.path.join(tmp_dir, "radio.db")
+        await asyncio.to_thread(_backup_database, backup_path)
+        await message.reply_document(
+            document=FSInputFile(backup_path, filename="radio.db")
+        )
 
 
 async def blacklist(message: Message, uow: UnitOfWork):
@@ -1573,7 +1593,9 @@ async def force_play_playlist(message: Message, uow: UnitOfWork, is_once: bool):
         if not playlist_id:
             await message.reply("Не вдалося визначити playlist_id з посилання.")
             return
-        playlist = ytmusic.get_playlist(playlist_id, limit=None)
+        playlist = await asyncio.to_thread(
+            ytmusic.get_playlist, playlist_id, limit=None
+        )
         tracks = playlist.get("tracks", [])
     except Exception as e:
         await message.reply(f"Помилка при отриманні плейлиста: {e}")
@@ -1724,7 +1746,9 @@ async def background_play_playlist(message: Message, uow: UnitOfWork, is_once: b
         if not playlist_id:
             await message.reply("Не вдалося визначити playlist_id з посилання.")
             return
-        playlist = ytmusic.get_playlist(playlist_id, limit=None)
+        playlist = await asyncio.to_thread(
+            ytmusic.get_playlist, playlist_id, limit=None
+        )
         tracks = playlist.get("tracks", [])
     except Exception as e:
         await message.reply(f"Помилка при отриманні плейлиста: {e}")

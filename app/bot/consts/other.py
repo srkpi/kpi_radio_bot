@@ -11,3 +11,6 @@ LONG_ETHER_DURATION = timedelta(hours=2)
 # A queued song that would start later than this after its expected play time
 # is cancelled instead of being played.
 ALARM_MAX_DELAY = timedelta(minutes=30)
+# During an alarm, today's ethers that have started or start sooner than this
+# don't accept orders.
+ALARM_ORDER_MIN_LEAD = timedelta(hours=1)

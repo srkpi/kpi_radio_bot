@@ -1,6 +1,8 @@
 import asyncio
+import logging
 import mpv
 import threading
+import time
 
 from aiogram import Bot
 from datetime import date, datetime, timedelta
@@ -21,6 +23,8 @@ from app.bot.services.song_downloader import (
 from app.bot.states.alert_state import get_alert_state
 from app.database import sessionmaker
 from app.settings import settings
+
+logger = logging.getLogger(__name__)
 
 ytdl_opts = "extractor-args=youtube:player_client=android"
 
@@ -108,18 +112,51 @@ async def mpv_log_error(component: str, message: str) -> None:
         await bot.session.close()
 
 
+# mpv can repeat the same error hundreds of times in a row (e.g. "Too many events
+# queued."). Every report used to start a thread with its own event loop and bot
+# session, so the same error is reported at most once per this interval.
+MPV_ERROR_REPORT_INTERVAL_SECONDS = 60
+_last_error_report: dict[tuple[str, str], float] = {}
+_error_report_lock = threading.Lock()
+
+
+def _should_report_mpv_error(component: str, message: str) -> bool:
+    now = time.monotonic()
+
+    with _error_report_lock:
+        last = _last_error_report.get((component, message))
+        if last is not None and now - last < MPV_ERROR_REPORT_INTERVAL_SECONDS:
+            return False
+
+        _last_error_report[(component, message)] = now
+
+        if len(_last_error_report) > 100:
+            for key in [
+                key
+                for key, reported_at in _last_error_report.items()
+                if now - reported_at >= MPV_ERROR_REPORT_INTERVAL_SECONDS
+            ]:
+                del _last_error_report[key]
+
+    return True
+
+
 def mpv_log(loglevel: str, component: str, message: str) -> None:
     print("[{}] ({}) {}".format(loglevel, component, message))
 
-    if loglevel == "error" and component != "ffmpeg":
+    if (
+        loglevel == "error"
+        and component != "ffmpeg"
+        and _should_report_mpv_error(component, message)
+    ):
 
         def run():
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            loop.run_until_complete(mpv_log_error(component, message))
-            loop.close()
+            try:
+                asyncio.run(mpv_log_error(component, message))
+            except Exception as e:
+                print(f"Could not report the mpv error: {e}")
 
-        threading.Thread(target=run).start()
+        threading.Thread(target=run, daemon=True).start()
 
 
 physical_player = MPVPlayer(
@@ -206,6 +243,31 @@ async def _get_order_play_source(order: Order) -> Optional[str]:
     return None
 
 
+_background_tasks: set["asyncio.Task[None]"] = set()
+
+
+def play_order_in_background(order: Order) -> None:
+    """
+    Download the order (if needed) and start it without making the caller wait.
+
+    Downloading a song can take a long time. Doing that inside a bot handler keeps
+    the user's Redis lock (it expires after 60 seconds) and the handler's database
+    transaction open for the whole download. Must be called from the event loop.
+    """
+
+    async def run() -> None:
+        try:
+            source = await _get_order_play_source(order)
+            if source:
+                player.play(source)
+        except Exception:
+            logger.exception("Could not start order %s", order.id)
+
+    task = asyncio.get_running_loop().create_task(run())
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+
 async def get_current_track(
     async_session: async_sessionmaker[AsyncSession],
 ) -> Optional[str]:
@@ -226,6 +288,21 @@ async def get_current_track(
     # Songs delayed too long (e.g. by an air-raid alarm) must not be played
     await cleanup_stale_orders(async_session)
 
+    order = await _claim_next_order(async_session, now)
+    if order is None:
+        return None
+
+    # The song may have to be downloaded first. That is done after the transaction
+    # is committed: otherwise the SQLite write lock is held for the whole download
+    # and every other writer (orders, moderation, the player) hits "database is
+    # locked".
+    return await _get_order_play_source(order)
+
+
+async def _claim_next_order(
+    async_session: async_sessionmaker[AsyncSession], now: datetime
+) -> Optional[Order]:
+    """Pick the next order of the current ether and mark it as started."""
     async with async_session() as session, session.begin():
         async with UnitOfWork(session) as uow:
             ether = await uow.ethers.find_one(
@@ -236,7 +313,7 @@ async def get_current_track(
             )
 
             if not ether:
-                return
+                return None
 
             order = await uow.orders.find_one(
                 Order.ether_id == ether.id,
@@ -259,7 +336,7 @@ async def get_current_track(
                 )
 
                 if not order:
-                    return
+                    return None
 
                 order.confirmed = True
                 order.decided_by = 0
@@ -270,7 +347,8 @@ async def get_current_track(
 
             await uow.flush()
 
-            return await _get_order_play_source(order)
+    # The session does not expire objects on commit, so the order stays usable
+    return order
 
 
 async def set_latest_track_played(async_session):
@@ -303,24 +381,81 @@ async def set_latest_track_played(async_session):
                     delete_song(video_id)
 
 
+_main_loop: Optional[asyncio.AbstractEventLoop] = None
+_end_file_lock = asyncio.Lock()
+
+MARK_PLAYED_ATTEMPTS = 3
+MARK_PLAYED_RETRY_DELAY_SECONDS = 1
+
+
+def set_main_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """Register the loop that runs the bot; mpv callbacks hand their work to it."""
+    global _main_loop
+    _main_loop = loop
+
+
+async def _mark_latest_track_played() -> bool:
+    for attempt in range(1, MARK_PLAYED_ATTEMPTS + 1):
+        try:
+            await set_latest_track_played(sessionmaker)
+            return True
+        except Exception:
+            logger.exception(
+                "Could not mark the finished track as played (attempt %s/%s)",
+                attempt,
+                MARK_PLAYED_ATTEMPTS,
+            )
+            if attempt < MARK_PLAYED_ATTEMPTS:
+                await asyncio.sleep(MARK_PLAYED_RETRY_DELAY_SECONDS)
+
+    return False
+
+
+async def _handle_end_file(reason: int) -> None:
+    # Serialized: two files can end right after each other
+    async with _end_file_lock:
+        try:
+            marked = await _mark_latest_track_played()
+
+            if reason == 2:  # If stopped
+                if datetime.now() > player.last_play + timedelta(seconds=10):
+                    player.is_playing = False
+
+                return
+
+            # Never leave the flag set: nothing else would ever reset it and the
+            # auto recovery would not start the player again until a restart
+            player.is_playing = False
+
+            if not marked:
+                # The finished track is still queued, so looking for the next
+                # track now would just pick it again. The auto recovery restarts
+                # the queue within a minute (worst case the track repeats once,
+                # which beats silence until the next restart).
+                return
+
+            track = await get_current_track(sessionmaker)
+            if track:
+                player.play(track)
+        except Exception:
+            logger.exception("Could not handle the end of a track")
+            if reason != 2:
+                player.is_playing = False
+
+
 @physical_player.event_callback("end-file")
 def on_end_file(event):
     print("Physical player:", event)
 
-    loop = asyncio.new_event_loop()
-    loop.run_until_complete(set_latest_track_played(sessionmaker))
-
-    if event.data.reason == 2:  # If stopped
-        if datetime.now() > player.last_play + timedelta(seconds=10):
-            player.is_playing = False
-
+    # This runs on mpv's single event thread. While it is blocked (database,
+    # downloading the next song, ...) mpv cannot deliver events and its queue
+    # overflows ("Too many events queued."), so only hand the work over here.
+    loop = _main_loop
+    if loop is None or loop.is_closed():
+        logger.error("end-file event received while the event loop is not running")
         return
 
-    player.is_playing = False
-
-    track = loop.run_until_complete(get_current_track(sessionmaker))
-    if track:
-        player.play(track)
+    asyncio.run_coroutine_threadsafe(_handle_end_file(event.data.reason), loop)
 
 
 @streaming_player.event_callback("end-file")

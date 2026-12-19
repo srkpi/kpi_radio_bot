@@ -78,7 +78,7 @@ def update_monitor_url() -> None:
         }
         payload = {"url": str(settings.BASE_URL)}
 
-        requests.request("PATCH", url, headers=headers, json=payload)
+        requests.request("PATCH", url, headers=headers, json=payload, timeout=10)
 
 
 def get_clean_ngrok_tokens() -> list[str]:

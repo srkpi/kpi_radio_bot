@@ -1,3 +1,4 @@
+import asyncio
 import html
 import operator
 from datetime import date, datetime, timedelta, time
@@ -18,13 +19,17 @@ from aiogram_dialog.widgets.text import Const, Format, Jinja
 
 from app.bot.banned_user_exception import BannedUserException
 from app.bot.consts.ethers import SCHEDULE
-from app.bot.consts.other import AVERAGE_SONG_SWITCH_DELAY, WEEKDAYS
+from app.bot.consts.other import (
+    ALARM_ORDER_MIN_LEAD,
+    AVERAGE_SONG_SWITCH_DELAY,
+    WEEKDAYS,
+)
 from app.bot.keyboards.confirm import get_confirm_keyboard, get_moderation_keyboard
 from app.bot.models import Ether, Order
 from app.bot.models.auto_moderation import AutoModeration
 from app.bot.models.banned_user import BannedUser
 from app.bot.models.day_state import DayState
-from app.bot.player.mpv_player import player, _get_order_play_source
+from app.bot.player.mpv_player import play_order_in_background
 from app.bot.repositories.uow import UnitOfWork
 from app.bot.routers.player_menu import get_ethers_info, select_ether_handler
 from app.bot.services.song_downloader import (
@@ -163,14 +168,16 @@ async def search_song_by_url(
 
     if "spotify.com" in url:
         is_spotify = True
-        track_info = get_track_info(url)
+        track_info = await asyncio.to_thread(get_track_info, url)
         if track_info:
             spotify_title = track_info["name"]
             artist = track_info["artists"][0]["name"]
             song_original_full_title = f"{spotify_title} {artist}"
             song_full_title = song_original_full_title
 
-            song_search = ytmusic.search(song_full_title, filter="songs", limit=1)
+            song_search = await asyncio.to_thread(
+                ytmusic.search, song_full_title, filter="songs", limit=1
+            )
             if not len(song_search):
                 await message.answer(
                     f"Не вдалося знайти трек {song_full_title} на YouTube"
@@ -211,7 +218,7 @@ async def search_song_by_url(
             )
             return
 
-        get_song_result = ytmusic.get_song(video_id)
+        get_song_result = await asyncio.to_thread(ytmusic.get_song, video_id)
         video_details = get_song_result.get("videoDetails")
         if not video_details:
             await message.answer("На жаль, я не можу програти цю пісню :(")
@@ -238,7 +245,7 @@ async def search_song_by_url(
             await message.answer("Пісня занадто коротка!")
             return
 
-    language = get_song_language(song_full_title)
+    language = await asyncio.to_thread(get_song_language, song_full_title)
 
     if language == "ru":
         language = detect_language_advanced(song_full_title)
@@ -830,14 +837,13 @@ async def on_ether_selected(
 
         # Play right now
         order.play_start = datetime.now()
-
-        # Always download the song before handing it to the player (mpv's
-        # ytdl hook is unreliable for direct YouTube URLs).
-        source = await _get_order_play_source(order)
-        if source:
-            player.play(source)
-
         await uow.flush()
+
+        # The song is downloaded before it is handed to the player (mpv's ytdl
+        # hook is unreliable for direct YouTube URLs). That can take a long time,
+        # so it must not happen inside this handler: it holds the user's Redis
+        # lock (expires after 60 s) and an open database transaction.
+        play_order_in_background(order)
 
         return
 
@@ -853,6 +859,20 @@ def has_time_passed(cur_time: time, time_str: str | None) -> bool:
     check_time = time(hour, minute)
 
     return cur_time >= check_time
+
+
+def is_blocked_by_alarm(ether: dict, day_schedule: list[dict], now: datetime) -> bool:
+    def block_name(slot: dict) -> str:
+        return slot.get("unlock_name", slot["name"])
+
+    # Slots split by a podcast are one ether, so it starts with its first slot
+    block_start = min(
+        datetime.strptime(slot["start"], "%H:%M").time()
+        for slot in day_schedule
+        if block_name(slot) == block_name(ether)
+    )
+
+    return datetime.combine(now.date(), block_start) - now < ALARM_ORDER_MIN_LEAD
 
 
 async def get_ethers_by_day(day: int, uow: UnitOfWork, dialog_manager: DialogManager):
@@ -904,11 +924,21 @@ async def get_ethers_by_day(day: int, uow: UnitOfWork, dialog_manager: DialogMan
         if now < end_time:
             ether_list.append(ether)
 
-    if len(ether_list) == 0:
-        return []
+    if day == 0:
+        available = ether_list
+        if await get_alert_state():
+            current = datetime.now()
+            available = [
+                ether
+                for ether in ether_list
+                if not is_blocked_by_alarm(ether, day_schedule, current)
+            ]
 
-    if day == 0 and await get_alert_state():
-        return ether_list[1:]
+        dialog_manager.dialog_data["blocked_by_alarm"] = len(available) < len(
+            ether_list
+        )
+
+        return available
 
     return ether_list
 
@@ -988,7 +1018,12 @@ async def get_grouped_ethers(
 
         grouped_ethers[group_name].append(ether)
 
-    indexed_groups = [(i, group) for i, group in enumerate(grouped_ethers.values())]
+    # The id must not depend on the position in the list: ethers drop out of it
+    # over time, and an old button would then select a different ether
+    indexed_groups = [
+        (int(group[-1]["start"].replace(":", "")), group)
+        for group in grouped_ethers.values()
+    ]
 
     return indexed_groups
 
@@ -998,7 +1033,7 @@ async def get_ethers(dialog_manager: DialogManager, **kwargs):
     uow: UnitOfWork = dialog_manager.middleware_data["uow"]
     ethers = await get_grouped_ethers(day, uow, dialog_manager)
 
-    if day == 0 and await get_alert_state():
+    if day == 0 and dialog_manager.dialog_data.get("blocked_by_alarm"):
         await dialog_manager.middleware_data["bot"].send_message(
             chat_id=dialog_manager.event.from_user.id,
             text=f"Наразі лунає тривога. Замовлення на поточний етер не приймаються, однак Ви можете замовити на інші!",

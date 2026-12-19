@@ -45,9 +45,19 @@ LANGUAGE_FLAGS = {
 }
 
 
+GENIUS_TIMEOUT_SECONDS = 10
+
+
 def get_song_language(name: str) -> Optional[str]:
     url = "https://genius-song-language-api.vercel.app/search?q=" + quote_plus(name)
-    res = requests.get(url)
+    try:
+        res = requests.get(url, timeout=GENIUS_TIMEOUT_SECONDS)
+    except requests.RequestException as e:
+        # The language is optional: a slow or unreachable API must not block or
+        # break the order
+        logging.error(f"GENIUS | Song: {name}. Request failed: {e}")
+        return None
+
     if res.status_code != 200:
         if res.status_code == 404:
             return logging.info(f"GENIUS | Song: {name}. 404 Not Found")
@@ -61,7 +71,11 @@ def get_song_language(name: str) -> Optional[str]:
             f"GENIUS | Song: {name}. Error: {res.status_code}. Response: {res_formatted}"
         )
 
-    language: Optional[str] = res.json().get("language")
+    try:
+        language: Optional[str] = res.json().get("language")
+    except ValueError:
+        logging.error(f"GENIUS | Song: {name}. Invalid JSON: {res.text[:200]}")
+        return None
 
     logging.info(
         f"GENIUS | Song: {name}. Language: {language if language else 'not specified'}"

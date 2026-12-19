@@ -1,14 +1,20 @@
 import asyncio
+import logging
+from contextlib import asynccontextmanager
+from typing import AsyncGenerator
+
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.fsm.storage.base import DefaultKeyBuilder
+from aiogram.fsm.storage.base import DefaultKeyBuilder, StorageKey
 from aiogram.fsm.storage.redis import RedisStorage, RedisEventIsolation
 from aiogram_dialog import setup_dialogs
+from redis.asyncio.lock import Lock
+from redis.exceptions import LockError
 
 from app.bot.middlewares.database import DatabaseMiddleware
 from app.bot.models import Base
-from app.bot.player.mpv_player import player, get_current_track
+from app.bot.player.mpv_player import player, get_current_track, set_main_loop
 from app.bot.player.streamer import ffmpeg_streamer
 from app.bot.routers import router
 from app.bot.scheduler import Scheduler
@@ -23,6 +29,35 @@ from app.redis import redis_connection
 from app.settings import settings
 
 
+logger = logging.getLogger(__name__)
+
+
+class TolerantRedisEventIsolation(RedisEventIsolation):
+    """
+    RedisEventIsolation whose lock may expire without failing the update.
+
+    aiogram's lock has a 60 s TTL. When a handler runs longer, the key expires and
+    releasing it raises "Cannot release a lock that's no longer owned" although
+    the update has long been handled; that produced the "Error Alert" messages.
+    """
+
+    @asynccontextmanager
+    async def lock(self, key: StorageKey) -> AsyncGenerator[None, None]:
+        redis_key = self.key_builder.build(key, "lock")
+        redis_lock = self.redis.lock(name=redis_key, **self.lock_kwargs, lock_class=Lock)
+
+        await redis_lock.acquire()
+        try:
+            yield None
+        finally:
+            try:
+                await redis_lock.release()
+            except LockError:
+                logger.warning(
+                    "Handler held the isolation lock %s longer than its timeout", redis_key
+                )
+
+
 async def start_current_ether():
     track = await get_current_track(sessionmaker)
     if track:
@@ -30,6 +65,8 @@ async def start_current_ether():
 
 
 async def on_startup(bot: Bot) -> None:
+    set_main_loop(asyncio.get_running_loop())
+
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
@@ -76,7 +113,7 @@ async def on_shutdown(bot: Bot) -> None:
 def create_dispatcher() -> Dispatcher:
     key_builder = DefaultKeyBuilder(with_destiny=True)
     storage = RedisStorage(redis_connection, key_builder)
-    events_isolation = RedisEventIsolation(redis_connection, key_builder)
+    events_isolation = TolerantRedisEventIsolation(redis_connection, key_builder)
 
     dispatcher = Dispatcher(storage=storage, events_isolation=events_isolation)
 

@@ -9,7 +9,7 @@ from sqlalchemy.orm import selectinload
 from app.bot.consts.other import AVERAGE_SONG_SWITCH_DELAY
 from app.bot.keyboards.confirm import get_confirm_keyboard
 from app.bot.models import Order
-from app.bot.player.mpv_player import player, _get_order_play_source
+from app.bot.player.mpv_player import play_order_in_background
 from app.bot.repositories.uow import UnitOfWork
 from app.bot.schemas.confirm import ConfirmOrder
 from app.bot.services.auto_moderation import set_auto_moderation
@@ -125,6 +125,7 @@ async def confirm_order(
             file_id = order.file_id
             is_file_order = bool(file_id)
             download_song = True
+            start_playback = False
 
             order_title = html.escape(order.title)
 
@@ -196,9 +197,7 @@ async def confirm_order(
                     order.play_start = play_time
 
                     download_song = False
-                    source = await _get_order_play_source(order)
-                    if source:
-                        player.play(source)
+                    start_playback = True
 
                     play_time_str = play_time.strftime("%H:%M")
 
@@ -259,6 +258,11 @@ async def confirm_order(
                 )
 
             await uow.flush()
+
+            if start_playback:
+                # Downloading the song can take long: don't make the moderator's
+                # button press (and its database transaction) wait for it
+                play_order_in_background(order)
 
             if download_song:
                 if is_file_order:
