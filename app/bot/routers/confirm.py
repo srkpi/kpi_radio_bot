@@ -155,13 +155,18 @@ async def confirm_order(
 
                     minus_playing = 0
                     if current_playing:
-                        minus_playing = max(
-                            round(
-                                (
-                                    current_datetime - current_playing.play_start
-                                ).total_seconds()
+                        # Not more than the song lasts: a leftover that is still
+                        # marked as playing must not eat the time of other orders
+                        minus_playing = min(
+                            max(
+                                round(
+                                    (
+                                        current_datetime - current_playing.play_start
+                                    ).total_seconds()
+                                ),
+                                0,
                             ),
-                            0,
+                            current_playing.duration,
                         )
                         total_duration -= minus_playing
 

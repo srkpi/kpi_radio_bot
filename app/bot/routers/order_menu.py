@@ -406,10 +406,14 @@ async def on_ether_selected(
                 Order.confirmed == True,
             )
 
+            # Orders waiting for moderation. Background playlist tracks
+            # (ordered_by == 0) are no orders: they only play when the queue is
+            # empty, so they must not push real orders back (or out of the ether).
             ether_orders_2 = await uow.orders.find(
                 Order.ether_id == ether.id,
                 Order.played == False,
                 Order.decision_timestamp == None,
+                Order.ordered_by != 0,
             )
 
             ether_orders = ether_orders_1 + ether_orders_2
@@ -446,9 +450,16 @@ async def on_ether_selected(
                     )
 
                     if current_playing and current_playing.play_start:
-                        total_duration -= max(
-                            round((now - current_playing.play_start).total_seconds()),
-                            0,
+                        # Not more than the song lasts: a leftover that is still
+                        # marked as playing must not eat the time of other orders
+                        total_duration -= min(
+                            max(
+                                round(
+                                    (now - current_playing.play_start).total_seconds()
+                                ),
+                                0,
+                            ),
+                            current_playing.duration,
                         )
 
                     # ── FIX: include switch delays for active ether ──────────

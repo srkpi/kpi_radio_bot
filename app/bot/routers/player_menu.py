@@ -81,6 +81,29 @@ def _format_track_link(order: Order | None, fallback: str = "відсутній"
     return f"📁 {safe_title}"
 
 
+def is_on_moderation(order: Order) -> bool:
+    """
+    An order that a moderator has not decided on yet.
+
+    Such orders are stored with confirmed=False (the column is never NULL) and no
+    decision. Background playlist tracks (ordered_by == 0) look the same, but
+    nobody ordered them: they only play when the queue is empty, so they must not
+    take time from real orders.
+    """
+    return (
+        not order.confirmed
+        and order.decision_timestamp is None
+        and order.ordered_by != 0
+    )
+
+
+def get_playing_order(orders: list[Order]) -> Order | None:
+    """The song that is on air in this list of orders: the last one that started."""
+    started = [o for o in orders if o.confirmed and not o.played and o.play_start]
+
+    return max(started, key=lambda o: o.play_start, default=None)
+
+
 async def get_ethers_info(
     uow: UnitOfWork,
     current_order: Order | None,
@@ -152,7 +175,7 @@ async def get_ethers_info(
             calculate_duration_orders = [
                 order
                 for order in ether.orders
-                if not order.played and (order.confirmed or order.confirmed is None)
+                if not order.played and (order.confirmed or is_on_moderation(order))
             ]
 
             start_dt = datetime.combine(ether.ether_date, ether.start_time)
@@ -160,22 +183,22 @@ async def get_ethers_info(
             play_delay = AVERAGE_SONG_SWITCH_DELAY * len(calculate_duration_orders)
 
             if now > start_dt and now < end_dt:
-                on_moderation_time = 0
-                to_play_time = 0
+                # Looked up among this ether's own orders: the globally newest
+                # started order may belong to another ether (or be a leftover)
+                playing_order = get_playing_order(calculate_duration_orders)
 
+                time_taken = 0
                 for order in calculate_duration_orders:
-                    if order.confirmed is None:
-                        on_moderation_time += order.duration
-                    elif (
-                        current_order
-                        and order.id == current_order.id
-                        and order.play_start
-                    ):
-                        to_play_time += (now - order.play_start).total_seconds()
+                    if order is playing_order:
+                        # Only what is left of it still takes ether time. It used
+                        # to count what was already played, so a song that had
+                        # just started counted ~0 and the free time was too high,
+                        # then it dropped twice as fast as the clock.
+                        elapsed = (now - order.play_start).total_seconds()
+                        time_taken += min(max(order.duration - elapsed, 0), order.duration)
                     else:
-                        to_play_time += order.duration
+                        time_taken += order.duration
 
-                time_taken = on_moderation_time + to_play_time
                 free_time = max(
                     (end_dt - now).total_seconds() - time_taken - play_delay, 0
                 )
