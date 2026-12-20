@@ -67,6 +67,15 @@ def encoder_command() -> list[str]:
         "on",
         "-content_type",
         "application/ogg",
+        # Send data out at once. By default ffmpeg collects Ogg pages for a
+        # second and the output buffer (32 KB) is written only when full.
+        # Music fills it in ~2 s, but silence encodes to a few bytes per frame,
+        # so it can take minutes: the end of a song and the silence after it
+        # stay inside ffmpeg while the listeners' players are starved.
+        "-page_duration",
+        "100000",
+        "-flush_packets",
+        "1",
         "-f",
         "ogg",
         "icecast://source:RadioKPI@localhost:8001/stream",
