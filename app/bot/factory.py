@@ -64,6 +64,37 @@ async def start_current_ether():
         player.play(track)
 
 
+_startup_tasks: set["asyncio.Task[None]"] = set()
+
+
+async def finish_startup(bot: Bot) -> None:
+    """
+    The part of the startup that has to wait for something (the streamer, the
+    statistics, downloading the current song) but not the rest of the bot.
+
+    uvicorn starts listening only after the lifespan startup is finished, so
+    everything done in on_startup delays the first answer on the port, which is
+    what a deploy waits for. Downloading the current song alone can take minutes
+    on a Raspberry Pi.
+    """
+    try:
+        await asyncio.sleep(10)
+
+        try:
+            await update_statistics(sessionmaker)
+        except Exception as e:
+            print(e)
+
+        await start_current_ether()
+        await bot.send_message(
+            chat_id=settings.ADMINS_CHAT_ID,
+            message_thread_id=settings.ADMINS_STREAM_THREAD_ID,
+            text=f"Я запустився 🚀🤖⚡️\n\nТранслюю аудіо на: {settings.BASE_URL}stream",
+        )
+    except Exception:
+        logger.exception("Finishing the startup failed")
+
+
 async def on_startup(bot: Bot) -> None:
     set_main_loop(asyncio.get_running_loop())
 
@@ -87,19 +118,10 @@ async def on_startup(bot: Bot) -> None:
         )
 
     await ffmpeg_streamer.start()
-    await asyncio.sleep(10)
 
-    try:
-        await update_statistics(sessionmaker)
-    except Exception as e:
-        print(e)
-
-    await start_current_ether()
-    await bot.send_message(
-        chat_id=settings.ADMINS_CHAT_ID,
-        message_thread_id=settings.ADMINS_STREAM_THREAD_ID,
-        text=f"Я запустився 🚀🤖⚡️\n\nТранслюю аудіо на: {settings.BASE_URL}stream",
-    )
+    task = asyncio.create_task(finish_startup(bot))
+    _startup_tasks.add(task)
+    task.add_done_callback(_startup_tasks.discard)
 
 
 async def on_shutdown(bot: Bot) -> None:
