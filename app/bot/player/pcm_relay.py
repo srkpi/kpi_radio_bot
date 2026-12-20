@@ -144,14 +144,20 @@ class SilenceFiller:
                     break
             elif delay < -0.5:
                 # we were stalled for long (suspended machine, ...): do not try
-                # to catch up with a burst
+                # to catch up with a burst. Listeners fall behind by this much.
+                print(f"pcm relay: stalled for {-delay:.1f}s")
                 next_tick = now
 
             out, playing = self._next_chunk(playing, time.monotonic())
+            written_at = time.monotonic()
             try:
                 self._sink.write(out)
                 self._sink.flush()
             except (BrokenPipeError, OSError, ValueError):
                 self.sink_failed.set()
                 return
+            blocked = time.monotonic() - written_at
+            if blocked > 0.5:
+                # the encoder did not take the data: it is stuck or starved
+                print(f"pcm relay: the encoder did not read for {blocked:.1f}s")
             next_tick += self._chunk_seconds

@@ -63,8 +63,13 @@ def encoder_command() -> list[str]:
         "libopus",
         "-b:a",
         "128k",
+        # Constant bitrate. With variable bitrate silence shrinks to ~0.5 KB/s
+        # (music is ~16 KB/s), and everything between ffmpeg and the player
+        # that waits for a few KB before passing data on (proxies, the
+        # browser's own read buffer) then holds the stream for tens of
+        # seconds: the player freezes and, after it continues, stays behind.
         "-vbr",
-        "on",
+        "off",
         "-content_type",
         "application/ogg",
         # Send data out at once. By default ffmpeg collects Ogg pages for a
