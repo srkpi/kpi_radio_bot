@@ -17,6 +17,7 @@ from app.bot.routers.errors import (
     user_feedback_is_banned,
     user_is_banned,
 )
+from app.bot.routers.fallback import fallback_router
 from app.bot.routers.feedback_menu import feedback_menu
 from app.bot.routers.help_menu import help_menu
 from app.bot.routers.commands import (
@@ -326,6 +327,8 @@ private_router.include_router(order_menu)
 private_router.include_router(schedule_menu)
 private_router.include_router(player_menu)
 private_router.include_router(feedback_menu)
+# last: it only gets what no dialog and no handler above has taken
+private_router.include_router(fallback_router)
 
 router.include_router(private_router)
 
