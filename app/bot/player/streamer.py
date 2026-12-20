@@ -1,5 +1,9 @@
 import asyncio
 import logging
+import subprocess
+import threading
+
+from app.bot.player.pcm_relay import SilenceFiller
 
 logger = logging.getLogger(__name__)
 
@@ -10,26 +14,105 @@ RESTART_MAX_DELAY = 30.0
 # Ran at least this long: the next failure starts the backoff from scratch
 HEALTHY_RUN_SECONDS = 60.0
 
+SAMPLE_RATE = 48000
+CHANNELS = 2
+
+
+def capture_command() -> list[str]:
+    """Reads what the streaming mpv plays into the ALSA loopback, as raw PCM."""
+    return [
+        "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
+        "-f",
+        "alsa",
+        "-ac",
+        str(CHANNELS),
+        "-ar",
+        str(SAMPLE_RATE),
+        "-i",
+        "hw:Loopback,1",
+        "-f",
+        "s16le",
+        "-ac",
+        str(CHANNELS),
+        "-ar",
+        str(SAMPLE_RATE),
+        # do not sit on the last samples of a song until the next one starts
+        "-flush_packets",
+        "1",
+        "pipe:1",
+    ]
+
+
+def encoder_command() -> list[str]:
+    """Encodes raw PCM from stdin and sends it to icecast."""
+    return [
+        "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
+        "-f",
+        "s16le",
+        "-ac",
+        str(CHANNELS),
+        "-ar",
+        str(SAMPLE_RATE),
+        "-i",
+        "pipe:0",
+        "-c:a",
+        "libopus",
+        "-b:a",
+        "128k",
+        "-vbr",
+        "on",
+        "-content_type",
+        "application/ogg",
+        "-f",
+        "ogg",
+        "icecast://source:RadioKPI@localhost:8001/stream",
+    ]
+
 
 class FFmpegStreamer:
     """
-    Pushes the audio loopback to icecast with ffmpeg.
+    Pushes the audio loopback to icecast:
+
+        ALSA loopback -> ffmpeg (capture) -> SilenceFiller -> ffmpeg (encoder) -> icecast
+
+    The SilenceFiller is what keeps the stream going while nothing is played.
+    The loopback gives no samples then, so a single ffmpeg from the loopback to
+    icecast stops producing the stream, and listeners' players freeze and fall
+    behind real time (see SilenceFiller).
 
     start() is safe to call any number of times, also concurrently: it starts
-    ffmpeg only if it is not running. A watcher restarts ffmpeg whenever it
-    exits on its own (ALSA hiccup, icecast restart, ...), because without ffmpeg
-    the /stream mount is gone and every listener's stream just stops.
+    the pipeline only if it is not running. A watcher restarts it whenever a
+    part dies on its own (ALSA hiccup, icecast restart, ...), because without
+    the encoder the /stream mount is gone and every listener's stream just stops.
     """
 
     def __init__(self):
-        self.proc = None
+        self.capture: subprocess.Popen | None = None
+        self.encoder: subprocess.Popen | None = None
+        self.relay: SilenceFiller | None = None
         self._lock = asyncio.Lock()
         self._stopping = False
         self._watcher: asyncio.Task | None = None
-        self._stderr_task: asyncio.Task | None = None
+
+    @property
+    def proc(self) -> subprocess.Popen | None:
+        return self.encoder
 
     def is_running(self) -> bool:
-        return self.proc is not None and self.proc.returncode is None
+        # locals: a cleanup running in a thread may reset the attributes
+        capture, encoder, relay = self.capture, self.encoder, self.relay
+        return (
+            capture is not None
+            and encoder is not None
+            and relay is not None
+            and capture.poll() is None
+            and encoder.poll() is None
+            and relay.alive
+        )
 
     async def start(self):
         async with self._lock:
@@ -37,59 +120,80 @@ class FFmpegStreamer:
             if self.is_running():
                 return
 
-            await self._spawn()
+            await self._cleanup()
+            self._spawn()
             if self._watcher is None or self._watcher.done():
                 self._watcher = asyncio.create_task(self._watch())
 
-    async def _spawn(self):
-        ffmpeg_cmd = [
-            "ffmpeg",
-            "-nostdin",
-            "-f",
-            "alsa",
-            "-ac",
-            "2",
-            "-ar",
-            "48000",
-            "-i",
-            "hw:Loopback,1",
-            "-c:a",
-            "libopus",
-            "-b:a",
-            "128k",
-            "-vbr",
-            "on",
-            "-content_type",
-            "application/ogg",
-            "-f",
-            "ogg",
-            "icecast://source:RadioKPI@localhost:8001/stream",
-        ]
-
-        self.proc = await asyncio.create_subprocess_exec(
-            *ffmpeg_cmd,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
+    def _spawn(self) -> None:
+        self.capture = subprocess.Popen(
+            capture_command(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
-        print(f"Started ffmpeg with PID {self.proc.pid}")
+        try:
+            self.encoder = subprocess.Popen(
+                encoder_command(),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+        except BaseException:
+            self.capture.kill()
+            raise
 
-        self._stderr_task = asyncio.create_task(self._read_stderr(self.proc))
+        print(
+            f"Started ffmpeg: capture PID {self.capture.pid}, "
+            f"encoder PID {self.encoder.pid}"
+        )
+
+        self.relay = SilenceFiller(
+            self.capture.stdout,
+            self.encoder.stdin,
+            sample_rate=SAMPLE_RATE,
+            channels=CHANNELS,
+        )
+        self.relay.start()
+
+        for proc, label in ((self.capture, "capture"), (self.encoder, "encoder")):
+            threading.Thread(
+                target=self._read_stderr,
+                args=(proc, label),
+                name=f"ffmpeg-{label}-log",
+                daemon=True,
+            ).start()
+
+    @staticmethod
+    def _read_stderr(proc: subprocess.Popen, label: str) -> None:
+        assert proc.stderr is not None
+        try:
+            for line in iter(proc.stderr.readline, b""):
+                print(f"ffmpeg {label}: {line.decode(errors='ignore').rstrip()}")
+        except (OSError, ValueError):
+            pass
 
     async def _watch(self):
         loop = asyncio.get_running_loop()
         delay = RESTART_MIN_DELAY
 
         while not self._stopping:
-            proc = self.proc
             started = loop.time()
-            code = await proc.wait()
+            while not self._stopping and self.is_running():
+                await asyncio.sleep(0.5)
             if self._stopping:
                 return
 
             if loop.time() - started >= HEALTHY_RUN_SECONDS:
                 delay = RESTART_MIN_DELAY
-            print(f"ffmpeg exited with code {code}, restarting in {delay:.0f}s")
+            capture, encoder, relay = self.capture, self.encoder, self.relay
+            print(
+                "ffmpeg pipeline stopped "
+                f"(capture exit={capture.poll() if capture else None}, "
+                f"encoder exit={encoder.poll() if encoder else None}, "
+                f"relay alive={relay.alive if relay else None}), "
+                f"restarting in {delay:.0f}s"
+            )
             await asyncio.sleep(delay)
             delay = min(delay * 2, RESTART_MAX_DELAY)
 
@@ -97,26 +201,44 @@ class FFmpegStreamer:
                 if self._stopping:
                     return
                 if self.is_running():
-                    continue
+                    continue  # start() was faster
                 try:
-                    await self._spawn()
+                    await self._cleanup()
+                    self._spawn()
                 except Exception:
-                    # self.proc is still the dead one, so the next iteration
-                    # comes straight back here after a longer pause
+                    # nothing is running, so the loop above comes straight back
+                    # here after a longer pause
                     logger.exception("Could not restart ffmpeg")
 
-    @staticmethod
-    async def _read_stderr(proc):
-        assert proc.stderr is not None
-        buffer = b""
-        while True:
-            chunk = await proc.stderr.read(1024)
-            if not chunk:
-                break
-            buffer += chunk
-            while b"\n" in buffer:
-                line, buffer = buffer.split(b"\n", 1)
-                print(f"ffmpeg: {line.decode(errors='ignore').rstrip()}")
+    async def _cleanup(self):
+        await asyncio.to_thread(self._terminate_all)
+
+    def _terminate_all(self) -> None:
+        """Stops whatever is left of the pipeline (blocking, run in a thread)."""
+        relay, capture, encoder = self.relay, self.capture, self.encoder
+        if relay is not None:
+            relay.stop()
+        procs = [p for p in (capture, encoder) if p is not None]
+        for proc in procs:
+            if proc.poll() is None:
+                proc.terminate()
+        for proc in procs:
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                print("ffmpeg did not exit, killing it...")
+                proc.kill()
+                proc.wait()
+        for pipe in (
+            capture.stdout if capture else None,
+            encoder.stdin if encoder else None,
+        ):
+            try:
+                if pipe is not None:
+                    pipe.close()
+            except (OSError, ValueError):
+                pass
+        self.capture = self.encoder = self.relay = None
 
     async def stop(self):
         self._stopping = True
@@ -124,15 +246,9 @@ class FFmpegStreamer:
             self._watcher.cancel()
             self._watcher = None
 
-        if self.proc and self.proc.returncode is None:
+        if self.capture is not None or self.encoder is not None:
             print("Stopping ffmpeg process...")
-            self.proc.terminate()
-            try:
-                await asyncio.wait_for(self.proc.wait(), timeout=5)
-            except asyncio.TimeoutError:
-                print("ffmpeg did not exit, killing it...")
-                self.proc.kill()
-                await self.proc.wait()
+            await self._cleanup()
             print("ffmpeg stopped")
 
 

@@ -1,0 +1,157 @@
+import logging
+import threading
+import time
+from typing import BinaryIO
+
+logger = logging.getLogger(__name__)
+
+
+class SilenceFiller:
+    """
+    Copies raw PCM from `source` to `sink` in real time and fills every moment
+    without audio with silence.
+
+    Why: the stream is captured from an ALSA loopback. While nothing is played
+    into it (between songs, while the next song is being downloaded) the
+    loopback delivers NO samples and the capture simply waits. The encoder then
+    produces nothing either, so the stream's timeline stops while the wall
+    clock keeps going: listeners' players run dry ("loading" with a frozen
+    timer) and later continue from where they stopped, minutes behind the live
+    broadcast. With silence filled in, the timeline always matches real time.
+
+    Audio is passed through unchanged (bit for bit) and in order; the only
+    thing added is zeros. It runs in threads of its own so that a busy asyncio
+    loop cannot make the sound stutter.
+    """
+
+    def __init__(
+        self,
+        source: BinaryIO,
+        sink: BinaryIO,
+        *,
+        sample_rate: int = 48000,
+        channels: int = 2,
+        sample_width: int = 2,
+        chunk_ms: int = 20,
+        prefill_ms: int = 100,
+        max_buffer_ms: int = 500,
+        flush_after_ms: int = 60,
+    ):
+        self._source = source
+        self._sink = sink
+
+        self._frame = channels * sample_width
+        bytes_per_ms = sample_rate * self._frame / 1000
+        self._chunk_bytes = int(bytes_per_ms * chunk_ms) // self._frame * self._frame
+        self._chunk_seconds = self._chunk_bytes / (sample_rate * self._frame)
+        self._prefill_bytes = int(bytes_per_ms * prefill_ms)
+        self._max_bytes = int(bytes_per_ms * max_buffer_ms)
+        self._flush_after = flush_after_ms / 1000
+        self._silence = bytes(self._chunk_bytes)
+
+        self._buf = bytearray()
+        self._lock = threading.Lock()
+        self._last_data = 0.0
+        self._stop = threading.Event()
+        self.source_ended = threading.Event()
+        self.sink_failed = threading.Event()
+        self._threads: list[threading.Thread] = []
+
+    @property
+    def alive(self) -> bool:
+        return (
+            not self._stop.is_set()
+            and not self.source_ended.is_set()
+            and not self.sink_failed.is_set()
+        )
+
+    def start(self) -> None:
+        self._threads = [
+            threading.Thread(target=self._read_loop, name="pcm-read", daemon=True),
+            threading.Thread(target=self._write_loop, name="pcm-write", daemon=True),
+        ]
+        for t in self._threads:
+            t.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        for t in self._threads:
+            # the reader may sit in a blocking read until its pipe is closed
+            if t.name == "pcm-write":
+                t.join(timeout=2)
+
+    def _read_loop(self) -> None:
+        read = getattr(self._source, "read1", None) or self._source.read
+        try:
+            while not self._stop.is_set():
+                data = read(65536)
+                if not data:
+                    break
+                with self._lock:
+                    self._buf += data
+                    self._last_data = time.monotonic()
+        except (OSError, ValueError):
+            pass  # the pipe was closed under us
+        finally:
+            self.source_ended.set()
+
+    def _next_chunk(self, playing: bool, now: float) -> tuple[bytes, bool]:
+        """Returns what to send in this tick and whether we are in 'playing'."""
+        chunk = self._chunk_bytes
+        with self._lock:
+            # only whole frames: a chunk that ends in the middle of a frame
+            # would swap the channels for the rest of the stream
+            avail = len(self._buf) - len(self._buf) % self._frame
+
+            if avail > self._max_bytes:
+                # we are consuming slower than the audio arrives: skip the
+                # oldest part instead of lagging further and further behind
+                drop = (avail - self._prefill_bytes) // self._frame * self._frame
+                del self._buf[:drop]
+                avail -= drop
+
+            if not playing and avail >= self._prefill_bytes:
+                playing = True
+
+            if playing:
+                if avail >= chunk:
+                    out = bytes(self._buf[:chunk])
+                    del self._buf[:chunk]
+                    return out, True
+                # ran dry: pad what is left and collect a little first again
+                out = bytes(self._buf[:avail]) + bytes(chunk - avail)
+                del self._buf[:avail]
+                return out, False
+
+            # idle. A short tail (end of a song) is below the prefill level:
+            # do not keep it until the next song, send it once the audio stopped
+            if avail and now - self._last_data >= self._flush_after:
+                take = min(avail, chunk)
+                out = bytes(self._buf[:take]) + bytes(chunk - take)
+                del self._buf[:take]
+                return out, False
+
+        return self._silence, False
+
+    def _write_loop(self) -> None:
+        next_tick = time.monotonic()
+        playing = False
+        while not self._stop.is_set():
+            now = time.monotonic()
+            delay = next_tick - now
+            if delay > 0:
+                if self._stop.wait(delay):
+                    break
+            elif delay < -0.5:
+                # we were stalled for long (suspended machine, ...): do not try
+                # to catch up with a burst
+                next_tick = now
+
+            out, playing = self._next_chunk(playing, time.monotonic())
+            try:
+                self._sink.write(out)
+                self._sink.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                self.sink_failed.set()
+                return
+            next_tick += self._chunk_seconds
