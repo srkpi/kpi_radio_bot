@@ -1,9 +1,9 @@
 import asyncio
 import logging
 import subprocess
+import sys
 import threading
-
-from app.bot.player.pcm_relay import SilenceFiller
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -16,6 +16,16 @@ HEALTHY_RUN_SECONDS = 60.0
 
 SAMPLE_RATE = 48000
 CHANNELS = 2
+
+
+def relay_command() -> list[str]:
+    """
+    The silence filler, as a program of its own. It must not live inside the bot
+    process: whatever keeps the bot busy for a second (a long C call that holds
+    the GIL, a starved interpreter) would then stop the audio for everybody, and
+    every stopped second leaves all listeners a second further behind.
+    """
+    return [sys.executable, "-u", str(Path(__file__).with_name("pcm_relay.py"))]
 
 
 def capture_command() -> list[str]:
@@ -91,12 +101,13 @@ class FFmpegStreamer:
     """
     Pushes the audio loopback to icecast:
 
-        ALSA loopback -> ffmpeg (capture) -> SilenceFiller -> ffmpeg (encoder) -> icecast
+        ALSA loopback -> ffmpeg (capture) -> pcm_relay -> ffmpeg (encoder) -> icecast
 
-    The SilenceFiller is what keeps the stream going while nothing is played.
-    The loopback gives no samples then, so a single ffmpeg from the loopback to
+    pcm_relay is what keeps the stream going while nothing is played. The
+    loopback gives no samples then, so a single ffmpeg from the loopback to
     icecast stops producing the stream, and listeners' players freeze and fall
-    behind real time (see SilenceFiller).
+    behind real time (see SilenceFiller). The three programs are connected by
+    pipes directly, the bot only starts, watches and restarts them.
 
     start() is safe to call any number of times, also concurrently: it starts
     the pipeline only if it is not running. A watcher restarts it whenever a
@@ -106,8 +117,8 @@ class FFmpegStreamer:
 
     def __init__(self):
         self.capture: subprocess.Popen | None = None
+        self.relay: subprocess.Popen | None = None
         self.encoder: subprocess.Popen | None = None
-        self.relay: SilenceFiller | None = None
         self._lock = asyncio.Lock()
         self._stopping = False
         self._watcher: asyncio.Task | None = None
@@ -116,17 +127,13 @@ class FFmpegStreamer:
     def proc(self) -> subprocess.Popen | None:
         return self.encoder
 
-    def is_running(self) -> bool:
+    def _parts(self) -> list[subprocess.Popen | None]:
         # locals: a cleanup running in a thread may reset the attributes
-        capture, encoder, relay = self.capture, self.encoder, self.relay
-        return (
-            capture is not None
-            and encoder is not None
-            and relay is not None
-            and capture.poll() is None
-            and encoder.poll() is None
-            and relay.alive
-        )
+        return [self.capture, self.relay, self.encoder]
+
+    def is_running(self) -> bool:
+        parts = self._parts()
+        return all(p is not None and p.poll() is None for p in parts)
 
     async def start(self):
         async with self._lock:
@@ -140,37 +147,47 @@ class FFmpegStreamer:
                 self._watcher = asyncio.create_task(self._watch())
 
     def _spawn(self) -> None:
-        self.capture = subprocess.Popen(
-            capture_command(),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
+        started: list[subprocess.Popen] = []
         try:
-            self.encoder = subprocess.Popen(
+            capture = subprocess.Popen(
+                capture_command(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            started.append(capture)
+            relay = subprocess.Popen(
+                relay_command(),
+                stdin=capture.stdout,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            started.append(relay)
+            # the pipe now belongs to the next program; our copy must go,
+            # or the end of the pipe never reaches it when a part dies
+            assert capture.stdout is not None
+            capture.stdout.close()
+            encoder = subprocess.Popen(
                 encoder_command(),
-                stdin=subprocess.PIPE,
+                stdin=relay.stdout,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             )
+            started.append(encoder)
+            assert relay.stdout is not None
+            relay.stdout.close()
         except BaseException:
-            self.capture.kill()
+            for proc in started:
+                proc.kill()
             raise
 
+        self.capture, self.relay, self.encoder = capture, relay, encoder
         print(
-            f"Started ffmpeg: capture PID {self.capture.pid}, "
-            f"encoder PID {self.encoder.pid}"
+            f"Started ffmpeg: capture PID {capture.pid}, relay PID {relay.pid}, "
+            f"encoder PID {encoder.pid}"
         )
 
-        self.relay = SilenceFiller(
-            self.capture.stdout,
-            self.encoder.stdin,
-            sample_rate=SAMPLE_RATE,
-            channels=CHANNELS,
-        )
-        self.relay.start()
-
-        for proc, label in ((self.capture, "capture"), (self.encoder, "encoder")):
+        for proc, label in ((capture, "capture"), (relay, "relay"), (encoder, "encoder")):
             threading.Thread(
                 target=self._read_stderr,
                 args=(proc, label),
@@ -200,12 +217,10 @@ class FFmpegStreamer:
 
             if loop.time() - started >= HEALTHY_RUN_SECONDS:
                 delay = RESTART_MIN_DELAY
-            capture, encoder, relay = self.capture, self.encoder, self.relay
+            exits = [p.poll() if p else None for p in self._parts()]
             print(
                 "ffmpeg pipeline stopped "
-                f"(capture exit={capture.poll() if capture else None}, "
-                f"encoder exit={encoder.poll() if encoder else None}, "
-                f"relay alive={relay.alive if relay else None}), "
+                f"(exit codes capture/relay/encoder = {exits}), "
                 f"restarting in {delay:.0f}s"
             )
             await asyncio.sleep(delay)
@@ -229,10 +244,7 @@ class FFmpegStreamer:
 
     def _terminate_all(self) -> None:
         """Stops whatever is left of the pipeline (blocking, run in a thread)."""
-        relay, capture, encoder = self.relay, self.capture, self.encoder
-        if relay is not None:
-            relay.stop()
-        procs = [p for p in (capture, encoder) if p is not None]
+        procs = [p for p in self._parts() if p is not None]
         for proc in procs:
             if proc.poll() is None:
                 proc.terminate()
@@ -243,16 +255,7 @@ class FFmpegStreamer:
                 print("ffmpeg did not exit, killing it...")
                 proc.kill()
                 proc.wait()
-        for pipe in (
-            capture.stdout if capture else None,
-            encoder.stdin if encoder else None,
-        ):
-            try:
-                if pipe is not None:
-                    pipe.close()
-            except (OSError, ValueError):
-                pass
-        self.capture = self.encoder = self.relay = None
+        self.capture = self.relay = self.encoder = None
 
     async def stop(self):
         self._stopping = True
@@ -260,7 +263,7 @@ class FFmpegStreamer:
             self._watcher.cancel()
             self._watcher = None
 
-        if self.capture is not None or self.encoder is not None:
+        if any(p is not None for p in self._parts()):
             print("Stopping ffmpeg process...")
             await self._cleanup()
             print("ffmpeg stopped")

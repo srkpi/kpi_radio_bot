@@ -1,9 +1,15 @@
-import logging
+import sys
 import threading
 import time
 from typing import BinaryIO
 
-logger = logging.getLogger(__name__)
+# This file is also run as a program (see main() below), outside of the bot's
+# process: it must import nothing but the standard library.
+
+
+def _warn(message: str) -> None:
+    # stderr: when run as a program, stdout carries the audio
+    print(message, file=sys.stderr, flush=True)
 
 
 class SilenceFiller:
@@ -20,8 +26,10 @@ class SilenceFiller:
     broadcast. With silence filled in, the timeline always matches real time.
 
     Audio is passed through unchanged (bit for bit) and in order; the only
-    thing added is zeros. It runs in threads of its own so that a busy asyncio
-    loop cannot make the sound stutter.
+    thing added is zeros. It runs in threads of its own, and in production as a
+    separate process (python pcm_relay.py < capture | encoder), so that neither
+    a busy asyncio loop nor a long-running C call in the bot that holds the GIL
+    can stop the sound.
     """
 
     def __init__(
@@ -53,6 +61,7 @@ class SilenceFiller:
         self._lock = threading.Lock()
         self._last_data = 0.0
         self._stop = threading.Event()
+        self._started_at = 0.0
         self.source_ended = threading.Event()
         self.sink_failed = threading.Event()
         self._threads: list[threading.Thread] = []
@@ -66,6 +75,7 @@ class SilenceFiller:
         )
 
     def start(self) -> None:
+        self._started_at = time.monotonic()
         self._threads = [
             threading.Thread(target=self._read_loop, name="pcm-read", daemon=True),
             threading.Thread(target=self._write_loop, name="pcm-write", daemon=True),
@@ -79,6 +89,9 @@ class SilenceFiller:
             # the reader may sit in a blocking read until its pipe is closed
             if t.name == "pcm-write":
                 t.join(timeout=2)
+
+    def _running_for(self) -> float:
+        return time.monotonic() - self._started_at
 
     def _read_loop(self) -> None:
         read = getattr(self._source, "read1", None) or self._source.read
@@ -145,7 +158,8 @@ class SilenceFiller:
             elif delay < -0.5:
                 # we were stalled for long (suspended machine, ...): do not try
                 # to catch up with a burst. Listeners fall behind by this much.
-                print(f"pcm relay: stalled for {-delay:.1f}s")
+                if self._running_for() > 5:
+                    _warn(f"pcm relay: stalled for {-delay:.1f}s")
                 next_tick = now
 
             out, playing = self._next_chunk(playing, time.monotonic())
@@ -157,7 +171,27 @@ class SilenceFiller:
                 self.sink_failed.set()
                 return
             blocked = time.monotonic() - written_at
-            if blocked > 0.5:
+            if blocked > 0.5 and self._running_for() > 5:
                 # the encoder did not take the data: it is stuck or starved
-                print(f"pcm relay: the encoder did not read for {blocked:.1f}s")
+                # (not reported during the first seconds: it is still starting)
+                _warn(f"pcm relay: the encoder did not read for {blocked:.1f}s")
             next_tick += self._chunk_seconds
+
+
+def main() -> int:
+    """stdin (raw PCM from the capture) -> stdout (raw PCM for the encoder)."""
+    relay = SilenceFiller(sys.stdin.buffer, sys.stdout.buffer)
+    relay.start()
+    try:
+        # leave as soon as either side is gone: the streamer restarts everything
+        while relay.alive:
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        relay.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
