@@ -9,6 +9,7 @@ from app.bot.repositories.banned_user import BannedUserRepository
 from app.bot.repositories.block_words import BlockPhraseRepository
 from app.bot.repositories.day_state import DayStateRepository
 from app.bot.repositories.ether import EtherRepository
+from app.bot.repositories.listener import ListenerRepository
 from app.bot.repositories.order import OrderRepository
 from app.bot.repositories.volume_change_point import VolumeChangePointRepository
 
@@ -23,6 +24,7 @@ class UnitOfWork:
     auto_moderation: AutoModerationRepository
     volume_change_points: VolumeChangePointRepository
     block_phrases: BlockPhraseRepository
+    listeners: ListenerRepository
 
     def __init__(self, session: AsyncSession):
         self._session = session
@@ -33,6 +35,7 @@ class UnitOfWork:
         self.auto_moderation = AutoModerationRepository(self._session)
         self.volume_change_points = VolumeChangePointRepository(self._session)
         self.block_phrases = BlockPhraseRepository(self._session)
+        self.listeners = ListenerRepository(self._session)
 
     async def __aenter__(self):
         return self

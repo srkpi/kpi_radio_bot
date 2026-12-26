@@ -70,6 +70,7 @@ from app.bot.routers.commands import (
     delete_volume_change_point,
 )
 from app.bot.routers.main_menu import main_menu
+from app.bot.routers.my_stats import my_stats_command
 from app.bot.routers.order_menu import order_menu
 from app.bot.routers.player_menu import player_menu
 from app.bot.routers.schedule_menu import schedule_menu
@@ -103,6 +104,7 @@ private_router.message.filter(F.chat.type == ChatType.PRIVATE)
 
 private_router.message.register(start, CommandStart())
 private_router.message.register(help_command, Command("help"))
+# private_router.message.register(my_stats_command, Command("stats"))
 private_router.message.register(traktor, Command("traktor"))
 private_router.message.register(
     admin_direct_audio,

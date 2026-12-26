@@ -5,6 +5,8 @@ USER_COMMANDS = [
     BotCommand(command="help", description="Допомога"),
 ]
 
+STATS_COMMAND = BotCommand(command="stats", description="Моя статистика")
+
 ADMIN_COMMANDS = [
     BotCommand(command="skip", description="Пропустити поточний трек"),
     BotCommand(command="cancel", description="Скасувати трек (+ реплай на замовлення)"),

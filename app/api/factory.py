@@ -17,12 +17,14 @@ from pydantic import AnyUrl
 
 from app.api.routes.alert import alert_router, sync_alert_state_on_startup
 from app.api.routes.index import index_router
+from app.api.routes.listeners import listeners_router
 from app.api.routes.stream import stream_router
 from app.api.routes.webhook import webhook_router
 from app.api.routes.statistics import statistics_router
 from app.api.exception_handler import exception_handler
 from app.api.stubs import BotStub, DispatcherStub, SecretStub
-from app.bot.consts.commands import ADMIN_COMMANDS, USER_COMMANDS
+from app.bot.consts.commands import ADMIN_COMMANDS, STATS_COMMAND, USER_COMMANDS
+from app.bot.services.website import website_enabled
 from app.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -60,8 +62,9 @@ async def update_admins(bot: Bot) -> None:
 
 
 async def upate_commands(bot: Bot) -> None:
+    user_commands = USER_COMMANDS # + ([STATS_COMMAND] if website_enabled() else [])
     await bot.set_my_commands(
-        commands=USER_COMMANDS, scope=BotCommandScopeAllPrivateChats()
+        commands=user_commands, scope=BotCommandScopeAllPrivateChats()
     )
     await bot.set_my_commands(
         commands=ADMIN_COMMANDS,
@@ -221,6 +224,7 @@ def create_app(bot: Bot, dispatcher: Dispatcher, webhook_secret: str) -> FastAPI
     app.include_router(alert_router)
     app.include_router(stream_router)
     app.include_router(statistics_router)
+    app.include_router(listeners_router)
 
     workflow_data = {
         "app": app,

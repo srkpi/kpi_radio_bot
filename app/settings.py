@@ -43,6 +43,13 @@ class Settings(BaseSettings):
 
     COOKIES_PATH: Optional[str] = None
 
+    # The statistics website, e.g. "https://stats.example.com". Personal pages
+    # and the website's listener data work only when both are set.
+    WEBSITE_URL: Optional[str] = None
+    # Shared with the website: protects /listeners and signs personal links.
+    # Generate with: python -c "import secrets; print(secrets.token_urlsafe(32))"
+    WEBSITE_SECRET: SecretStr = SecretStr("")
+
     @property
     def WEBHOOK_URL(self) -> str:
         return f"{self.BASE_URL}webhook"
